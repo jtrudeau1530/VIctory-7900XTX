@@ -38,9 +38,8 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
     assert!(source.card_sides().is_some() && destination.card_sides().is_some());
     let a = host.new_list().unwrap();
     let b = host.new_list().unwrap();
-    let readable = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let readable = READABLE;
+    let mut prior_addresses = BTreeSet::new();
     for round in 0..ROUNDS {
         if round != 0 { a.reset(); b.reset(); }
         assert_eq!(b.deferred().gpu_constants, 0);
@@ -98,9 +97,16 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
                 if !reference { b.list.ResourceBarrier(&[transition(&buffer, readable, D3D12_RESOURCE_STATE_COPY_SOURCE)]); }
                 let offset = gpu - buffer.GetGPUVirtualAddress();
                 b.list.CopyBufferRegion(&back, (i * LEN) as u64, &buffer, offset, LEN as u64);
+                if !reference && scratch_pool() {
+                    b.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, readable)]);
+                }
             }
             drop(buffer); // keep() must preserve it until completion
         }
+        if !reference && scratch_pool() && round != 0 {
+            assert_eq!(addresses, prior_addresses, "the previous completed list returned its scratch");
+        }
+        prior_addresses = addresses;
         if !reference {
         assert!(b.constant_from_gpu((dst + 112) as u64, LEN as u64).is_none(),
             "the per-recording allocation cap must preserve the CPU fallback");
@@ -131,6 +137,6 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
     }
     a.reset(); b.reset();
     assert_eq!(b.deferred().gpu_constants, 0);
-    eprintln!("reference_cpu_fill={reference}");
+    eprintln!("reference_cpu_fill={reference}, pooled_gpu_constants={}", scratch_pool());
     eprintln!("GPU_CONSTANT_TEST 32 disjoint copies, GPU writes plus async CPU changes and ordered conflicts, exact readback, caller release and fenced resets");
 }

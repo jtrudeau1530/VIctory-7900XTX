@@ -2358,6 +2358,9 @@ struct Deferred {
     copies: Vec<Step>,
     /// GPU constant buffers made in this recording; reset only after completion.
     gpu_constants: usize,
+    /// GPU constant scratch owned through the last submission of this list.
+    constant_scratch: Vec<ID3D12Resource>,
+    constant_scratch_common: bool,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -6447,6 +6450,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.close_constant_scratch();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -6497,7 +6501,17 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        let constant_scratch = {
+            let mut deferred = self.deferred();
+            let scratch = if deferred.constant_scratch_common {
+                std::mem::take(&mut deferred.constant_scratch)
+            } else {
+                Vec::new()
+            };
+            *deferred = Deferred::default();
+            scratch
+        };
+        constant_copy::give_constant_scratch(constant_scratch);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();

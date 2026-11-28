@@ -303,12 +303,21 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+        self.place_source_with(src, len, Self::between)
+    }
+
+    pub(super) fn place_source_with(
+        &self,
+        src: usize,
+        len: usize,
+        scratch: impl FnOnce(&Self, &Host, u64) -> Option<ID3D12Resource>,
+    ) -> Option<ID3D12Resource> {
         if !on() {
             return None;
         }
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let between = scratch(self, host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
@@ -322,7 +331,7 @@ impl HostList {
     }
 
     /// A buffer on the card for this recording alone.
-    fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+    pub(super) fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);

@@ -8,6 +8,24 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MOST: usize = 4;
 const RECENT_MOST: usize = 256;
+const SCRATCH_BYTES: u64 = 64 << 10;
+const SPARE_SCRATCH_LIMIT: usize = 256;
+const READABLE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
+
+struct SpareScratch(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded. Only closed lists that have
+// reached their fenced reset can transfer scratch to the idle pool.
+unsafe impl Send for SpareScratch {}
+static SPARE_SCRATCH: Mutex<Vec<SpareScratch>> = Mutex::new(Vec::new());
+
+fn scratch_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_CONSTANT_SCRATCH_POOL").is_some_and(|v| v == "1"))
+}
 static RECENT: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -35,10 +53,10 @@ fn recent_source(src: usize, len: usize) -> bool {
 
 impl HostList {
     /// Constant bytes whose recent placed copy already exists on the GPU.
-    /// Each copy has a new, aligned buffer; no overwritten per-draw slots.
+    /// Each copy owns its aligned buffer for the entire recording.
     /// The four-buffer cap bounds additional live allocation per recording.
     pub(crate) fn constant_from_gpu(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
-        if !on() || len == 0 || len > 1 << 16 { return None; }
+        if !on() || len == 0 || len > SCRATCH_BYTES { return None; }
         // Enhanced dependencies are not encoded by the frame recorder yet.
         #[cfg(feature = "diagnostics")]
         if crate::replay::record::on() { return None; }
@@ -56,14 +74,11 @@ impl HostList {
             COUNTS[2].fetch_add(1, Relaxed);
             return None;
         }
-        let buffer = self.place_source(address as usize, len as usize)?;
-        let readable = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let buffer = self.place_source_with(address as usize, len as usize, Self::constant_scratch)?;
         // SAFETY: place_source returned a retained buffer in COPY_SOURCE;
         // all source writes and this copy were ordered on the direct list.
         unsafe {
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, readable)]);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, READABLE)]);
         }
         self.deferred().gpu_constants += 1;
         COUNTS[1].fetch_add(1, Relaxed);
@@ -72,6 +87,52 @@ impl HostList {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         Some((buffer, gpu))
     }
+
+    fn constant_scratch(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+        if !scratch_pool() {
+            return self.between(host, len);
+        }
+        let spare = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let buffer = match spare {
+            Some(SpareScratch(buffer)) => buffer,
+            None => {
+                let buffer = host.uav_buffer(SCRATCH_BYTES)?;
+                name(&buffer, || "GPU constant scratch".into());
+                buffer
+            }
+        };
+        self.deferred().constant_scratch.push(buffer.clone());
+        Some(buffer)
+    }
+
+    /// End the recorded lifetime in COMMON before a future recording can
+    /// promote the same buffer to COPY_DEST. Keep every buffer until reset.
+    pub(super) fn close_constant_scratch(&self) {
+        let mut deferred = self.deferred();
+        if deferred.constant_scratch.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = deferred.constant_scratch.iter()
+            .map(|buffer| transition(buffer, READABLE, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        // SAFETY: the list is open, and every buffer was transitioned to
+        // READABLE for the constants this list recorded.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        deferred.constant_scratch_common = true;
+    }
+}
+
+/// Called only after this HostList's completed fence. Scratch from a discarded,
+/// unclosed recording never reaches the pool.
+pub(super) fn give_constant_scratch(mut buffers: Vec<ID3D12Resource>) {
+    if buffers.is_empty() {
+        return;
+    }
+    let mut pool = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let count = buffers.len().min(SPARE_SCRATCH_LIMIT - pool.len());
+    pool.extend(buffers.drain(..count).map(SpareScratch));
+    drop(pool);
+    drop(buffers);
 }
 
 #[cfg(feature = "diagnostics")]
