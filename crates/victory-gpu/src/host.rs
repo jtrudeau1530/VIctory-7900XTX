@@ -2359,7 +2359,7 @@ struct Deferred {
     /// GPU constant buffers made in this recording; reset only after completion.
     gpu_constants: usize,
     /// GPU constant scratch owned through the last submission of this list.
-    constant_scratch: Vec<ID3D12Resource>,
+    constant_scratch: Vec<constant_copy::Scratch>,
     constant_scratch_common: bool,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).

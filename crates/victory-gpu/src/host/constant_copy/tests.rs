@@ -9,6 +9,7 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
     };
     assert!(on(), "set VICTORY_GPU_CONSTANTS=1");
     let reference = std::env::var_os("GPU_CONSTANT_REFERENCE").is_some();
+    let pooled = scratch_pool() && !reference;
     let host = host().expect("hardware D3D12 host");
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, DXGI_ADAPTER_FLAG_SOFTWARE};
@@ -83,12 +84,13 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
         let back = host.read_back_buffer((MOST * LEN) as u64).unwrap();
         let mut addresses = BTreeSet::new();
         for i in 0..MOST {
+            let copied = if pooled && i == 0 { LEN / 2 } else { LEN };
             let (buffer, gpu) = if reference {
                 let (buffer, gpu, mapped) = b.scratch_held(LEN as u64).unwrap();
                 b.defer_fill_buffer(&buffer, mapped, (dst + 112) as *const u8, LEN);
                 (buffer, gpu)
             } else {
-                b.constant_from_gpu((dst + 112) as u64, LEN as u64)
+                b.constant_from_gpu((dst + 112) as u64, copied as u64)
                     .expect("recent placed bytes should use the GPU constant path")
             };
             assert_eq!(gpu % 256, 0);
@@ -97,13 +99,13 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
                 if !reference { b.list.ResourceBarrier(&[transition(&buffer, readable, D3D12_RESOURCE_STATE_COPY_SOURCE)]); }
                 let offset = gpu - buffer.GetGPUVirtualAddress();
                 b.list.CopyBufferRegion(&back, (i * LEN) as u64, &buffer, offset, LEN as u64);
-                if !reference && scratch_pool() {
+                if pooled {
                     b.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, readable)]);
                 }
             }
             drop(buffer); // keep() must preserve it until completion
         }
-        if !reference && scratch_pool() && round != 0 {
+        if pooled && round != 0 {
             assert_eq!(addresses, prior_addresses, "the previous completed list returned its scratch");
         }
         prior_addresses = addresses;
@@ -128,8 +130,12 @@ fn gpu_constants_keep_gpu_writes_cpu_changes_ordering_and_fenced_lifetimes() {
             back.Map(0, None, Some(&mut data)).unwrap();
             let actual = std::slice::from_raw_parts(data.cast::<u8>(), MOST * LEN);
             for i in 0..MOST {
-                assert_eq!(&actual[i * LEN..(i + 1) * LEN], expected.as_slice(),
+                let copied = if pooled && i == 0 { LEN / 2 } else { LEN };
+                let observed = &actual[i * LEN..(i + 1) * LEN];
+                assert_eq!(&observed[..copied], &expected[..copied],
                     "GPU writes and CPU changes, round {round} copy {i}");
+                assert!(observed[copied..].iter().all(|&byte| byte == 0),
+                    "a shorter constant copy must keep its untouched tail");
             }
             back.Unmap(0, None);
             host.device.GetDeviceRemovedReason().unwrap();

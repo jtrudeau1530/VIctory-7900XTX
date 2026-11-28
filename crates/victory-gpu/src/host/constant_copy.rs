@@ -16,11 +16,14 @@ const READABLE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-struct SpareScratch(ID3D12Resource);
+pub(super) struct Scratch {
+    buffer: ID3D12Resource,
+    copied_bytes: u64,
+}
 // SAFETY: D3D12 resources are free-threaded. Only closed lists that have
 // reached their fenced reset can transfer scratch to the idle pool.
-unsafe impl Send for SpareScratch {}
-static SPARE_SCRATCH: Mutex<Vec<SpareScratch>> = Mutex::new(Vec::new());
+unsafe impl Send for Scratch {}
+static SPARE_SCRATCH: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
 
 fn scratch_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -92,16 +95,23 @@ impl HostList {
         if !scratch_pool() {
             return self.between(host, len);
         }
-        let spare = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let buffer = match spare {
-            Some(SpareScratch(buffer)) => buffer,
+        let spare = {
+            let mut pool = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            // A shader may read beyond the copied bytes via a root CBV.
+            // Every byte previously written must be overwritten by this copy.
+            pool.iter().rposition(|scratch| scratch.copied_bytes == len)
+                .map(|index| pool.swap_remove(index))
+        };
+        let scratch = match spare {
+            Some(scratch) => scratch,
             None => {
                 let buffer = host.uav_buffer(SCRATCH_BYTES)?;
                 name(&buffer, || "GPU constant scratch".into());
-                buffer
+                Scratch { buffer, copied_bytes: len }
             }
         };
-        self.deferred().constant_scratch.push(buffer.clone());
+        let buffer = scratch.buffer.clone();
+        self.deferred().constant_scratch.push(scratch);
         Some(buffer)
     }
 
@@ -113,7 +123,7 @@ impl HostList {
             return;
         }
         let barriers: Vec<_> = deferred.constant_scratch.iter()
-            .map(|buffer| transition(buffer, READABLE, D3D12_RESOURCE_STATE_COMMON))
+            .map(|scratch| transition(&scratch.buffer, READABLE, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         // SAFETY: the list is open, and every buffer was transitioned to
         // READABLE for the constants this list recorded.
@@ -124,13 +134,13 @@ impl HostList {
 
 /// Called only after this HostList's completed fence. Scratch from a discarded,
 /// unclosed recording never reaches the pool.
-pub(super) fn give_constant_scratch(mut buffers: Vec<ID3D12Resource>) {
+pub(super) fn give_constant_scratch(mut buffers: Vec<Scratch>) {
     if buffers.is_empty() {
         return;
     }
     let mut pool = SPARE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     let count = buffers.len().min(SPARE_SCRATCH_LIMIT - pool.len());
-    pool.extend(buffers.drain(..count).map(SpareScratch));
+    pool.extend(buffers.drain(..count));
     drop(pool);
     drop(buffers);
 }
