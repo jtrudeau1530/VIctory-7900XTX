@@ -1094,6 +1094,24 @@ impl TextureQueue {
         due
     }
 
+    /// Collect candidates and counts during one traversal under the heap lock.
+    fn due_and_census(&self, frame: u64) -> (Due, [u64; 5]) {
+        let mut due = Due::default();
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, waiting) in &self.slots {
+            let partial = waiting.mapped > 0;
+            let retried = waiting.looks > 0;
+            census[2] += u64::from(retried && !partial);
+            census[3] += u64::from(partial);
+            if waiting.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(waiting.written));
+                due[usize::from(!retried && !partial)].push((waiting.written, index, waiting.write));
+            }
+        }
+        (due, census)
+    }
+
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
@@ -1911,9 +1929,17 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+        static SINGLE_SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let single_scan = *SINGLE_SCAN.get_or_init(|| {
+            std::env::var_os("VICTORY_TEXTURE_DUE_SINGLE_SCAN").is_some_and(|mode| mode == "1")
+        });
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            if single_scan && max != 0 {
+                textures.due_and_census(frame)
+            } else {
+                (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            }
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -5467,6 +5493,29 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn one_pass_texture_queue_matches_candidates_and_census() {
+        let mut queue = TextureQueue::default();
+        for i in 0..96 {
+            let frame = u64::from(i % 16);
+            queue.written(i, frame, frame + u64::from(i % 7), false);
+            let write = queue.slots[&i].write;
+            match i % 6 {
+                0 => queue.later(i, write, frame, 64),
+                1 => queue.partly(i, write, frame + 23, 4096),
+                2 => queue.hold(i, write, frame + 31),
+                3 => queue.recheck(i, write, frame + 29, (0, 4096), 1, 1, frame),
+                4 => queue.changed(i, frame + 2, frame + 5),
+                _ => queue.done(i, write),
+            }
+        }
+        for frame in [0, 1, 7, 19, 33, 64] {
+            let (due, census) = queue.due_and_census(frame);
+            assert_eq!(due, queue.all_due(frame));
+            assert_eq!(census, queue.census(frame));
+        }
     }
 
     /// Slots held back for lack of room on the card are not handed out
