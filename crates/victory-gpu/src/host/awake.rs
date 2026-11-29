@@ -11,6 +11,8 @@
 //! card is never idle. Nothing is sent once no submission has gone out for
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
+//! In idle mode, wait for the title's graphics completion fence before
+//! sending more keepalive work.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +46,10 @@ fn now_ms() -> u64 {
 
 /// When a submission was last sent ([`now_ms`] plus one; 0: never).
 static LAST: AtomicU64 = AtomicU64::new(0);
+/// The completion value for the most recent title graphics submission.
+static DRAWING: AtomicU64 = AtomicU64::new(0);
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
@@ -57,6 +63,8 @@ const TURN_MS: u64 = 20_000;
 enum Mode {
     Off,
     On,
+    /// Keep clocks up in gaps between title graphics submissions.
+    Idle,
     /// On and off by turns, to compare the two in one run (the log says when).
     ByTurns,
 }
@@ -65,13 +73,27 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
+        Ok("idle") => Mode::Idle,
         Ok("turns") => Mode::ByTurns,
         _ => Mode::Off,
     })
 }
 
-/// A submission of the title's goes to `device`'s drawing queue.
-pub(super) fn sent(device: &ID3D12Device) {
+/// The next submission is about to enter the drawing queue.
+pub(super) fn pending(target: u64) {
+    if mode() == Mode::Idle {
+        DRAWING.store(target, Ordering::Release);
+    }
+}
+
+fn graphics_idle(fence: &ID3D12Fence, target: u64) -> bool {
+    // SAFETY: the caller holds a live fence.
+    let done = unsafe { fence.GetCompletedValue() };
+    done != u64::MAX && done >= target
+}
+
+/// A submission went to the device's drawing queue.
+pub(super) fn sent(device: &ID3D12Device, graphics_fence: &ID3D12Fence) {
     if mode() == Mode::Off {
         return;
     }
@@ -82,9 +104,34 @@ pub(super) fn sent(device: &ID3D12Device) {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        let fence = (mode() == Mode::Idle).then(|| graphics_fence.clone());
         // Runs as long as the process does.
-        std::mem::forget(start(device, wanted));
+        std::mem::forget(start(device, move || {
+            if !wanted() {
+                return false;
+            }
+            if fence.as_ref().is_some_and(|fence| {
+                !graphics_idle(fence, DRAWING.load(Ordering::Acquire))
+            }) {
+                SKIPPED_BUSY.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        }));
     });
+}
+
+pub(super) fn line(frames: f64) {
+    let dispatches = DISPATCHES.swap(0, Ordering::Relaxed);
+    let busy = SKIPPED_BUSY.swap(0, Ordering::Relaxed);
+    if dispatches != 0 || busy != 0 {
+        tracing::info!(
+            idle_mode = mode() == Mode::Idle,
+            dispatches_per_frame = dispatches as f64 / frames,
+            busy_checks_per_frame = busy as f64 / frames,
+            "GPU clock keepalive"
+        );
+    }
 }
 
 /// The thread that keeps the card busy; it ends when this is dropped.
@@ -193,6 +240,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 continue;
             }
             queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
+            DISPATCHES.fetch_add(1, Ordering::Relaxed);
             value += 1;
             result = queue.Signal(&fence, value);
         }
@@ -207,6 +255,22 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 device"]
+    fn idle_keepalive_uses_the_completed_graphics_fence() {
+        let host = crate::host::host().expect("hardware D3D12 device");
+        // SAFETY: the test owns this fence and signals it from the CPU.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            assert!(graphics_idle(&fence, 0));
+            assert!(!graphics_idle(&fence, 1));
+            fence.Signal(1).unwrap();
+            assert!(graphics_idle(&fence, 1));
+            assert!(!graphics_idle(&fence, 2));
+        }
+        eprintln!("AWAKE_IDLE checks the graphics fence before submitting keepalive work");
+    }
 
     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
     /// awake meanwhile; the thread ends when it is let go.
