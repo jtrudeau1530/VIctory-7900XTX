@@ -3806,6 +3806,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    awake::line(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -5907,6 +5908,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            awake::pending(*submitted);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -5916,7 +5918,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
-            awake::sent(&self.device);
+            awake::sent(&self.device, &self.fence);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
